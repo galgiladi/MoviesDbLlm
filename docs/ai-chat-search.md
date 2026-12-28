@@ -1,5 +1,12 @@
 # AI Chat "Smart Search" on the Movies Page
 
+> **Datastore update:** this feature now runs on **OpenSearch**, after merging with phonetic search. Read
+> "Elasticsearch"/"ES" below as OpenSearch. The tools, prompt and Groq loop are unchanged. What differs:
+> - `plotEmbedding` is a `knn_vector` (HNSW, Lucene engine, cosine), created with the index instead of patched in.
+> - The hybrid search is one `bool.should` holding the lexical and `knn` clauses. Scores are still added.
+> - The Elastic licensing notes explain past decisions and no longer apply.
+> - Test results quoted below were measured on Elasticsearch with the full catalogue.
+
 Status: implemented (tool-calling design, v3 — see History below for the superseded v1 and the v2→v3
 tool-consolidation rationale).
 

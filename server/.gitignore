@@ -4,3 +4,4 @@ dist/
 data/.cache/
 data/seed-movies.json
 data/seed-actors.json
+data/mcp-keys.json*

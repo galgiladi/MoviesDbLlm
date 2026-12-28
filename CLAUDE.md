@@ -1,20 +1,24 @@
 # elastic-poc — Movie Explorer
 
-A demo app: React + TypeScript client, Node/Express + TypeScript API, Elasticsearch as the datastore. Indexes
+A demo app: React + TypeScript client, Node/Express + TypeScript API, OpenSearch as the datastore. Indexes
 up to ~100,000 real movies (title/year/genres/rating + actor, actress, director, writer, and producer credits)
-from IMDb's official bulk datasets, with server-side search (ranked by popularity), an "Ask AI" panel backed
-by Groq (tool-calling over the real ES data, not a stuffed context), inline score editing, and adding new
-movies by pasting an IMDb URL.
+from IMDb's official bulk datasets, with server-side search that matches by sound and across scripts (ranked by
+relevance x popularity), an "Ask AI" panel backed by Groq (tool-calling over the real index, not a stuffed
+context), inline score editing, adding new movies by pasting an IMDb URL, and a read-only MCP server.
+
+Production is **AWS OpenSearch Service**. Where older docs or comments say "ES", read OpenSearch.
 
 See [README.md](README.md) for setup/run steps. The original design plan lives in [docs/PLAN.md](docs/PLAN.md)
 — its Phase 1 section is still accurate for the search/scrape pieces; § Phase 2 covers the scale-up and index
-rename described below. The Ask AI feature (below) was added after Phase 1 and isn't reflected in it.
+rename described below. The Ask AI feature (below) was added after Phase 1 and isn't reflected in it. Phonetic search, the versioned indices and
+the migration are covered in [docs/phonetic-search.md](docs/phonetic-search.md).
 
 ## Layout
 
 ```
 elastic-poc/
-  docker-compose.yml   # Elasticsearch 8.15 + Kibana, no auth, localhost:9200 / :5601
+  docker-compose.yml   # OpenSearch 2.19.2 (+ ICU/phonetic plugins) + Dashboards, no auth, localhost:9200 / :5601
+  opensearch/          # Dockerfile for the local OpenSearch image with the analysis plugins
   server/              # Express + TypeScript API
   client/              # React + TypeScript client (Vite)
 ```
@@ -25,11 +29,15 @@ at the repo root, via `concurrently`).
 ## Server (`server/`)
 
 - `src/index.ts` → `app.ts`: bootstraps Express, calls `ensureIndices()` before listening.
-- `src/es/`: `client.ts` (singleton `@elastic/elasticsearch` client), `indices.ts` (mappings + `ensureIndices()`
-  for the `titles` and `people` indices — nested `credits`/`filmography` fields denormalize the relationship
-  both ways since ES has no joins). Each credit/filmography entry carries a `category`:
-  `actor | actress | director | writer | producer`, so a title's `credits` array covers its whole cast+crew in
-  one unified list rather than separate arrays per role.
+- `src/es/`:
+  - `client.ts`: singleton `@opensearch-project/opensearch` client, SigV4-signed when `OPENSEARCH_AWS_REGION` is
+    set, plus `searchDocs` / `searchAggs` / `getDoc`, which unwrap the `{ body }` responses. Prefer them over
+    calling `esClient.search` directly.
+  - `indices.ts`: analyzers (`folded`, `phonetic_any`), mappings and `ensureIndices()`. `titles` / `people` are
+    **aliases** for versioned indices (`titles_v2`). Nested `credits`/`filmography` fields denormalize the
+    relationship both ways since OpenSearch has no joins. Each entry carries a `category`:
+    `actor | actress | director | writer | producer`, so `credits` covers a title's whole cast+crew.
+  - `textQuery.ts`: `buildTextQuery()`, the folded/fuzzy/phonetic query used by both search bars.
 - `src/services/`:
   - `movies.service.ts`, `actors.service.ts` — search/get/create/patch against ES. `searchActors`'s `movieId`
     param (and the `GET /api/actors?movieId=` query param) is unchanged externally, but internally now queries
@@ -47,9 +55,7 @@ at the repo root, via `concurrently`).
     tools offered) purely to extract `{ references }` for the UI's clickable chips. The system prompt requires
     natural, Markdown-formatted answers with no mention of "the database"/tools — the client renders it with
     `react-markdown` + `remark-gfm`. **Deliberately few, broad tools**: `search_movies` folds lexical (BM25) and
-    semantic (kNN) search into one hybrid call (Elastic's one-click RRF hybrid retriever is Enterprise-only —
-    verified against Elastic's docs — so this uses the documented free-tier alternative, a plain `query` + `knn`
-    in one request, scores combined by addition); `aggregate` folds genre-level and person-level aggregation
+    semantic (kNN) search into one hybrid call (a `bool.should` of both, scores combined by addition); `aggregate` folds genre-level and person-level aggregation
     into one shape via a `dimension` param. Started as six separate tools (including `search_titles` +
     `semantic_search_plots` as two tools the model had to choose between, and a bespoke `find_people_by_genre`)
     but that turned out to be exactly the wrong shape — more tools to choose between meant more chances to pick
@@ -72,7 +78,7 @@ at the repo root, via `concurrently`).
      (via a TMDb enrichment step) is an explicit, deferred future addition, not part of this pipeline.
   3. `indexSeed.ts` — `ensureIndices()` then bulk-indexes both JSON files.
   Run `seed:download`/`seed:build`/`seed:index` individually if you need to redo one step (e.g. re-run
-  `seed:index` if it fails because Elasticsearch was still starting — the container needs a beat after
+  `seed:index` if it fails because OpenSearch was still starting — the container needs a beat after
   `docker compose up` before it accepts connections). At 100,000 movies, `seed:build`'s two full scans of
   `title.principals.tsv.gz` and `name.basics.tsv.gz` (both tens of millions of rows) are the slow steps —
   runtime is dominated by those linear file scans, not by the movie count itself.
@@ -89,10 +95,15 @@ at the repo root, via `concurrently`).
   field, skipping movies still on the templated description (reconstructs the exact template string to detect
   this — nothing meaningful to embed there). Progress persisted to
   `data/.cache/plot-embedding-progress.json`. No API key needed (fully local); ~30ms/movie on CPU.
+- `src/scripts/migrate/v2.ts` (`npm run migrate:v2`): copies the older cast-only `movies`/`actors` indices into
+  `titles_v2`/`people_v2`, converting the shape. Leaves the old indices in place, write-blocked, for rollback.
+- `src/mcp/`: the read-only MCP server. `createServer.ts` defines the tools for both entry points: `stdio.ts`
+  (local, no key) and `http.ts` (remote, port 4100, own process, API key per site via `auth.ts`, in-memory limits
+  via `limits.ts`). Keys are managed with `npm run mcp:keys`. See README § MCP server.
 
 ### API surface
 
-- `GET /api/movies?q=&page=&size=` — search (title/description/genres)
+- `GET /api/movies?q=&page=&size=` — search (title + cast name: folded/fuzzy/phonetic; description/genres: fuzzy)
 - `GET /api/movies/:id`
 - `POST /api/movies { imdbUrl }` — scrape + index a new movie, upserting its (actor-only) credits
 - `PATCH /api/movies/:id { score, description?, title? }`
@@ -127,6 +138,14 @@ each entry's role). `api/` holds typed fetch wrappers (`client.ts` reads `VITE_A
   (`GROQ_API_KEY` is required for Ask AI to work — free key at console.groq.com; `TMDB_API_KEY` is required for
   `npm run enrich:plots` — free key at themoviedb.org). `enrich:embeddings` and `semantic_search_plots` need no
   API key — the embedding model runs locally.
+
+- **Always read and write through the aliases** `TITLES_INDEX` / `PEOPLE_INDEX`, never through `*_vN`. A mapping or
+  analyzer change needs a new index version: bump `INDEX_VERSION`, reindex, and move the alias.
+- **Never put `fuzziness` on a `.phonetic` field.** Edit distance over sound codes matches almost anything.
+- **Never expose the main API port publicly.** It can change data and has no login; only the MCP HTTP port is meant
+  for outside callers. MCP tools stay read-only and build results field by field, never returning raw documents.
+- **MCP keys are for the owner's own testing only** until data rights are settled: IMDb forbids republishing its
+  dataset and TMDB forbids sublicensing.
 
 ## Known follow-ups (not started)
 

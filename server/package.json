@@ -13,18 +13,23 @@
     "seed": "npm run seed:download && npm run seed:build && npm run seed:index",
     "enrich:plots": "ts-node src/scripts/enrich/plots.ts",
     "enrich:embeddings": "ts-node src/scripts/enrich/embedPlots.ts",
-    "migrate:v2": "ts-node src/scripts/migrate/v2.ts"
+    "migrate:v2": "ts-node src/scripts/migrate/v2.ts",
+    "mcp:stdio": "node dist/mcp/stdio.js",
+    "mcp:http": "node dist/mcp/http.js",
+    "mcp:keys": "ts-node src/scripts/mcp/keys.ts"
   },
   "dependencies": {
     "@aws-sdk/credential-provider-node": "^3.972.99",
     "@huggingface/transformers": "^4.2.0",
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "@opensearch-project/opensearch": "^3.10.0",
     "axios": "^1.7.7",
     "cheerio": "^1.0.0",
     "cors": "^2.8.5",
     "dotenv": "^16.4.5",
     "express": "^4.21.0",
-    "groq-sdk": "^1.6.0"
+    "groq-sdk": "^1.6.0",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/cors": "^2.8.17",

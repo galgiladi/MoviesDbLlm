@@ -17,8 +17,8 @@ This feature makes the **regular search bar** match:
 - across scripts (Latin, Hebrew, Arabic, Cyrillic).
 
 Decisions:
-- **Ask AI stays a separate feature.** The LLM already gets the movie data in its prompt and handles misspellings
-  and other languages itself, so phonetic indexing would not improve it. The two are linked only through an
+- **Ask AI stays a separate feature.** It has its own search tools (see [ai-chat-search.md](ai-chat-search.md))
+  and the model usually corrects misspellings and translates names before calling them. The two are linked only through an
   "Ask AI about '…'" button. It appears when keyword search finds fewer than 3 results, pre-fills the AI panel
   and never auto-submits.
 - **Production is AWS OpenSearch Service.** Its `analysis-icu` and `analysis-phonetic` plugins come
@@ -41,7 +41,7 @@ A **multi-field** analyzes one stored value several ways into separate sub-field
 | `.folded` | `folded` | Ignores case, accents and script |
 | `.phonetic` | `phonetic_any` | Matches by sound |
 
-The fields that get these sub-fields are `movies.title`, `movies.cast.name` and `actors.name`.
+The fields that get these sub-fields are `titles.title`, `titles.credits.name` and `people.name`.
 
 ### Analyzer chains (`server/src/es/indices.ts`)
 
@@ -86,69 +86,66 @@ evidence can only add results, never outrank a strong match:
 | Layer | Clause | Boost | Catches |
 |---|---|---|---|
 | Folded | `match` on `.folded`, `operator: and` | 3 | "leon" → Léon, exact words in another script |
-| Fuzzy | `multi_match` with `fuzziness: AUTO`, `prefix_length: 1` | 1 | Typos: "Inceptoin", "Gladiater" |
-| Phonetic | `match` on `.phonetic`, `minimum_should_match: 75%` | 0.5 | Sound-alikes: "Shwarzeneger", "טיטניק" |
+| Fuzzy | `multi_match` with `fuzziness: AUTO`, `prefix_length: 1`, `operator: and` | 1 | Typos: "Inceptoin", "Gladiater" |
+| Phonetic | `match` on `.phonetic`, `minimum_should_match: 2<75%` | 0.5 | Sound-alikes: "Shwarzeneger", "טיטניק" |
 
 Rules:
 - **Never apply fuzziness to the phonetic field.** Edit distance over sound codes matches almost anything.
 - `prefix_length: 1` requires the first letter to match exactly, which cuts most fuzzy noise.
+- Queries of one or two words need every word to match, in the fuzzy and phonetic layers too. Otherwise
+  "Spider-Man" matches every title with "man". Longer queries need 75% in the phonetic layer.
 
 **Movies search** (`movies.service.ts`) runs the three layers on `title` (with `description`/`genres` in the
 fuzzy layer). It also runs them on **cast names** inside a `nested` query (`score_mode: max`, boost 0.6), so
-"Shwarzeneger" finds his films. A title match still outranks a cast match.
+"Shwarzeneger" finds his films. Only `actor`/`actress` credits count. A title
+match has a higher weight than a cast match. The text score is then multiplied by popularity
+(`log10(numVotes + 2)`), so a famous film beats an obscure one with a similar title.
 
 **Actors search** (`actors.service.ts`) runs the three layers on `name`.
 
 ## Index layout: versioned indices behind aliases
 
-The app reads and writes through the **aliases** `movies` and `actors`, never through a concrete index name.
-Each alias points at a versioned index (`movies` → `movies_v2`). A mapping change means:
+The app reads and writes through the **aliases** `titles` and `people`, never through a concrete index name.
+Each alias points at a versioned index (`titles` → `titles_v2`). A mapping change means:
 1. create a new `_vN` index,
 2. reindex into it,
 3. swap the alias atomically.
 
 There is no downtime and rollback is cheap.
 
-On startup, `ensureIndices()` does one of three things:
-- If the alias exists, nothing.
-- If a **pre-v2 concrete index** named `movies` exists, it logs a warning to run the migration. The old index
-  keeps working with the old search behaviour, because the `.folded`/`.phonetic` clauses match nothing.
-- If neither exists (fresh environment), it creates `movies_v2` with the alias attached. `seed:index` does the
-  same.
+On startup, `ensureIndices()` does nothing if the alias exists. Otherwise it creates `titles_v2` / `people_v2` with
+the alias attached, and warns if it finds an older `movies` / `actors` index whose data still needs migrating.
 
 ## Migration: `npm run migrate:v2` (`server/src/scripts/migrate/v2.ts`)
 
+The older layout (`movies`/`actors`) stores only the cast. The migration copies it into the current one.
+
 ```
-npm run migrate:v2 -- --dry-run      # create + fill + verify *_v2, stop before the swap
+npm run migrate:v2 -- --dry-run      # create + fill + verify *_v2, not live
 npm run migrate:v2                   # full migration
-npm run migrate:v2 -- --rollback     # point the aliases back at the *_v1 copies
+npm run migrate:v2 -- --rollback     # make the old indices writable again
 --skip-snapshot-check                # local only: no snapshot repository there
 ```
 
-Per index (`movies`, then `actors`):
-1. **Pre-checks.**
-   - `analysis-icu` and `analysis-phonetic` are present on every node.
-   - A successful snapshot from the last 24 hours exists.
-2. **Create `<name>_v2`** with the new settings and mappings, without the alias. A leftover `_v2` from an
-   earlier dry run is recreated.
-3. **Write-block the old index** (`index.blocks.write: true`). This brief freeze, seconds for about 5k
-   documents, stops a movie added from the IMDb form mid-copy from being lost. During it, adding or editing
-   movies fails.
-4. **`_reindex` old → v2.** The new analyzers run during the copy.
-5. **Verify.**
-   - Document counts are equal.
-   - A smoke query (a sample document's title or name) finds that document on v2.
-   - On failure the write block is removed and the aliases are left untouched.
-6. **`_clone` old → `<name>_v1`** as the rollback copy. Clone needs the write block from step 3. The block is
-   then cleared on the clone.
-7. **Atomic `_aliases` swap:** `remove_index: movies` + `add alias movies → movies_v2`.
-
-**Rollback** points the aliases at `*_v1`. Documents written after the migration are not in `_v1`.
+Per index (`movies` → `titles_v2`, then `actors` → `people_v2`):
+1. **Pre-checks.** The ICU, phonetic and k-NN plugins are on every node, and a successful snapshot from the last 24
+   hours exists.
+2. **Create the `_v2` index** without the alias. An empty one, or one left by a dry run, is recreated. One that is
+   live and has documents is never touched.
+3. **Write-block the old index**, so a movie added after the copy is not silently lost.
+4. **`_reindex` old → v2**, turning `cast` into `credits` and `movies` into `filmography`. The old data has no
+   roles, so every credit becomes `actor`. Only re-seeding adds directors, writers and producers.
+5. **Verify** equal document counts and a smoke query. On failure the write block is removed and nothing goes live.
+6. **Attach the alias.** The old index stays, read-only, as the rollback copy.
 
 **Production deploy order:**
-1. Deploy the new server code. It is compatible with the old index.
-2. Run `migrate:v2 -- --dry-run`, then `migrate:v2`.
-3. Delete `*_v1` after a few days.
+1. Run `migrate:v2 -- --dry-run`, then `migrate:v2`. The old server keeps serving reads, but adding and editing
+   movies fails from here until step 2.
+2. Deploy the new server straight away.
+3. Delete the old `movies`/`actors` indices after a few days.
+
+**Rollback:** run `--rollback`, then redeploy the old server. Changes made since the migration are not in the old
+indices. To migrate again later, delete `titles_v2`/`people_v2` first, or the script will consider it done.
 
 ## Client
 
@@ -159,6 +156,9 @@ Per index (`movies`, then `actors`):
   `initialQuestion` pre-filled. It does not auto-submit.
 
 ## Measured results (local, top-1000 seed)
+
+Measured before the merge with the Groq branch. Re-checked after it: Shwarzeneger, Dicaprio, דיקפריו (people only),
+טיטניק, Титаник, Gladiater and The Matrix. The other rows were not re-run.
 
 | Query | Movies page | Actors page |
 |---|---|---|
@@ -181,8 +181,7 @@ This is a small sample of about 20 queries, not a benchmark.
   collapses to `TR`.
 - **Hebrew prefixes** (ה, ו, ב, ל, מ, ש) stick to the word. "הטיטניק" ("the Titanic") does not match "Titanic".
 - **Word splits differ by language.** "Ди Каприо" is two tokens while "DiCaprio" is one.
-- **Inflated totals.** Common words like "the" match loosely, so "The Matrix" reports hundreds of hits. Ranking
-  is correct, but the count is not meaningful.
+- **Loose totals.** The count includes weak sound-alike matches ("Leon" also counts "Lion"), so it is not exact.
 - **Translated titles are not covered.** "הסנדק" is the Hebrew title for The Godfather; it means "the
   godfather" and sounds nothing like the English title. See next steps.
 
@@ -202,8 +201,8 @@ This is a small sample of about 20 queries, not a benchmark.
    as an extra `should` clause at boost 0.5. It fixes cases like שוורצנגר and Шварценеггер. It does not
    support Arabic.
 4. **Hebrew prefix stripping** as an extra search variant.
-5. **Later, semantic search** with multilingual embeddings via the OpenSearch k-NN plugin, for searching by
-   meaning ("a movie about a ship that sinks"). This is a separate, larger project.
+5. **Later, semantic search** with multilingual embeddings via the OpenSearch k-NN plugin, in the search bar. Ask AI
+   already does this in English. It would allow searching by meaning ("a movie about a ship that sinks"). This is a separate, larger project.
 
 ## Files
 
