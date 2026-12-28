@@ -96,6 +96,7 @@ export function ActorsPage() {
           <label htmlFor="movieFilter">...or filter by movie</label>
           <input
             id="movieFilter"
+            dir="auto"
             type="text"
             placeholder="Start typing a movie title..."
             value={movieQuery}

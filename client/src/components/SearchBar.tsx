@@ -17,6 +17,7 @@ export function SearchBar({ initialValue = '', placeholder, onSearch }: SearchBa
   return (
     <form className="search-bar" onSubmit={handleSubmit}>
       <input
+        dir="auto"
         type="text"
         value={value}
         onChange={(e) => setValue(e.target.value)}

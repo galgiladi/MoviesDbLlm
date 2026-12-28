@@ -1,11 +1,20 @@
-import { FormEvent, useState } from 'react';
+import { FormEvent, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { ChatReference, streamChatAnswer } from '../api/chat';
 
-export function AiSearchPanel() {
-  const [question, setQuestion] = useState('');
+interface AiSearchPanelProps {
+  /** Pre-fills the question (e.g. handed off from a keyword search with few results). Never auto-submits. */
+  initialQuestion?: string;
+}
+
+export function AiSearchPanel({ initialQuestion = '' }: AiSearchPanelProps) {
+  const [question, setQuestion] = useState(initialQuestion);
+
+  useEffect(() => {
+    if (initialQuestion) setQuestion(initialQuestion);
+  }, [initialQuestion]);
   const [answerText, setAnswerText] = useState('');
   const [status, setStatus] = useState('');
   const [references, setReferences] = useState<ChatReference[]>([]);
@@ -47,6 +56,7 @@ export function AiSearchPanel() {
     <div className="ai-panel">
       <form className="search-bar" onSubmit={handleSubmit}>
         <input
+          dir="auto"
           type="text"
           value={question}
           onChange={(e) => setQuestion(e.target.value)}

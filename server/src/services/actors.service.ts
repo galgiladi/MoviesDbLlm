@@ -1,5 +1,6 @@
-import { esClient } from '../es/client';
+import { esClient, getDoc, searchDocs } from '../es/client';
 import { PEOPLE_INDEX } from '../es/indices';
+import { buildTextQuery } from '../es/textQuery';
 import { Actor, FilmographyEntry } from '../types/actor';
 import { SearchResult } from './movies.service';
 
@@ -21,45 +22,27 @@ export async function searchActors({ q, movieId, page, size }: SearchActorsParam
       },
     };
   } else if (q && q.trim()) {
-    query = {
-      multi_match: {
-        query: q.trim(),
-        fields: ['name^3'],
-        fuzziness: 'AUTO',
-      },
-    };
+    query = buildTextQuery(q.trim(), {
+      fuzzy: ['name^3'],
+      folded: 'name.folded',
+      phonetic: 'name.phonetic',
+    });
   } else {
     query = { match_all: {} };
   }
 
-  const result = await esClient.search<Actor>({
-    index: PEOPLE_INDEX,
+  const { items, total } = await searchDocs<Actor>(PEOPLE_INDEX, {
     query,
     from: (page - 1) * size,
     size,
-    sort: movieId || (q && q.trim()) ? ['_score'] : [{ 'name.keyword': 'asc' as const }],
+    sort: movieId || (q && q.trim()) ? ['_score'] : [{ 'name.keyword': 'asc' }],
   });
 
-  const total = typeof result.hits.total === 'number'
-    ? result.hits.total
-    : result.hits.total?.value ?? 0;
-
-  return {
-    items: result.hits.hits.map((hit) => hit._source as Actor),
-    total,
-    page,
-    size,
-  };
+  return { items, total, page, size };
 }
 
 export async function getActorById(id: string): Promise<Actor | null> {
-  try {
-    const result = await esClient.get<Actor>({ index: PEOPLE_INDEX, id });
-    return result._source ?? null;
-  } catch (err: any) {
-    if (err?.meta?.statusCode === 404) return null;
-    throw err;
-  }
+  return getDoc<Actor>(PEOPLE_INDEX, id);
 }
 
 function slugifyName(name: string): string {
@@ -72,13 +55,11 @@ function slugifyName(name: string): string {
 }
 
 async function findActorByExactName(name: string): Promise<Actor | null> {
-  const result = await esClient.search<Actor>({
-    index: PEOPLE_INDEX,
+  const { items } = await searchDocs<Actor>(PEOPLE_INDEX, {
     query: { term: { 'name.keyword': name } },
     size: 1,
   });
-  const hit = result.hits.hits[0];
-  return hit?._source ?? null;
+  return items[0] ?? null;
 }
 
 /**
@@ -96,7 +77,7 @@ export async function upsertActorForMovie(name: string, filmographyRef: Filmogra
       await esClient.update({
         index: PEOPLE_INDEX,
         id: existing.id,
-        doc: { filmography },
+        body: { doc: { filmography } },
         refresh: 'wait_for',
       });
     }
@@ -107,7 +88,7 @@ export async function upsertActorForMovie(name: string, filmographyRef: Filmogra
   await esClient.index({
     index: PEOPLE_INDEX,
     id: actor.id,
-    document: actor,
+    body: actor,
     refresh: 'wait_for',
   });
   return actor;

@@ -51,15 +51,15 @@ interface TitleDoc {
 
 async function bulkUpdateEmbeddings(updates: { id: string; vector: number[] }[]): Promise<void> {
   if (updates.length === 0) return;
-  const result = await esClient.helpers.bulk({
-    datasource: updates,
-    onDocument: (u: { id: string; vector: number[] }) => [
+  const { body } = await esClient.bulk({
+    body: updates.flatMap((u) => [
       { update: { _index: TITLES_INDEX, _id: u.id } },
       { doc: { plotEmbedding: u.vector } },
-    ],
+    ]),
   });
-  if (result.failed > 0) {
-    console.warn(`  ${result.failed} embedding updates failed (of ${result.total}) - check ES logs.`);
+  const failed = body.items.filter((item) => item.update?.error).length;
+  if (failed > 0) {
+    console.warn(`  ${failed} embedding updates failed (of ${updates.length}) - check OpenSearch logs.`);
   }
 }
 
@@ -74,19 +74,21 @@ async function main() {
   console.log('Starting plot embedding pass (resumable - safe to Ctrl+C and re-run later)...');
 
   for (;;) {
-    const result = await esClient.search<TitleDoc>({
+    const { body } = await esClient.search({
       index: TITLES_INDEX,
-      size: PAGE_SIZE,
-      sort: [{ id: 'asc' as const }],
-      _source: ['id', 'title', 'year', 'genres', 'description'],
-      ...(searchAfter ? { search_after: searchAfter } : {}),
+      body: {
+        size: PAGE_SIZE,
+        sort: [{ id: 'asc' }],
+        _source: ['id', 'title', 'year', 'genres', 'description'],
+        ...(searchAfter ? { search_after: searchAfter as string[] } : {}),
+      },
     });
 
-    const hits = result.hits.hits;
+    const hits = body.hits.hits;
     if (hits.length === 0) break;
 
     for (const hit of hits) {
-      const doc = hit._source!;
+      const doc = hit._source as TitleDoc;
       totalScanned++;
 
       if (progress.done[doc.id]) continue;

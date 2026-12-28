@@ -12,12 +12,13 @@ async function bulkIndex<T extends { id: string }>(index: string, docs: T[]) {
 
   const result = await esClient.helpers.bulk({
     datasource: docs,
-    onDocument: (doc: T) => [{ index: { _index: index, _id: doc.id } }, doc],
+    // The OpenSearch bulk helper appends the document itself; onDocument only returns the action.
+    onDocument: (doc: T) => ({ index: { _index: index, _id: doc.id } }),
   });
 
   console.log(`Indexed into "${index}": ${result.successful} ok, ${result.failed} failed (of ${result.total}).`);
   if (result.failed > 0) {
-    console.warn('Some documents failed to index — check Elasticsearch logs / mapping compatibility.');
+    console.warn('Some documents failed to index — check OpenSearch logs / mapping compatibility.');
   }
 }
 

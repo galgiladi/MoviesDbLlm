@@ -1,9 +1,17 @@
 # IMDb Movies + Actors on Elasticsearch (POC)
 
-> Original design plan used to scaffold this project. Still accurate for the movies/actors/search/IMDb-scrape
-> pieces described here. The **Ask AI** chat feature (`server/src/services/chat.service.ts` +
-> `moviesContext.service.ts`, `client/src/components/AiSearchPanel.tsx`) was added afterward and isn't covered
-> below — see [CLAUDE.md](CLAUDE.md) for that.
+> This is the original design plan used to scaffold the project. It is still accurate for the movies, actors and
+> IMDb-scrape pieces. Three later changes are **not** reflected below:
+> - **Ask AI** chat: `server/src/services/chat.service.ts`, `moviesContext.service.ts` and
+>   `client/src/components/AiSearchPanel.tsx`. See [ai-chat-search.md](ai-chat-search.md).
+> - **Datastore:** moved from Elasticsearch 8.15 to **OpenSearch**. Production is AWS OpenSearch Service; locally
+>   it runs in Docker with the ICU and phonetic plugins. The server client is now
+>   `@opensearch-project/opensearch`.
+> - **Search:** the plain `multi_match` described below is replaced by a three-layer query (accent/script
+>   folded, fuzzy, phonetic) that also covers cast names. Indices are now versioned (`movies_v2`) behind the
+>   aliases `movies`/`actors`, with a migration script. See [phonetic-search.md](phonetic-search.md).
+>
+> Where this document says "Elasticsearch" or "ES", read "OpenSearch"; the modeling is the same.
 
 ## Context
 

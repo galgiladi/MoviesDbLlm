@@ -1,12 +1,12 @@
 import Groq from 'groq-sdk';
-import { esClient } from '../../es/client';
+import { getDoc, searchAggs, searchDocs, SearchHitsResult } from '../../es/client';
 import { TITLES_INDEX, PEOPLE_INDEX } from '../../es/indices';
 import { Movie } from '../../types/movie';
 import { Actor } from '../../types/actor';
 import { embedText } from '../embeddings';
 
 /**
- * Every tool the model can call is a small, hardcoded ES query — never a passthrough for
+ * Every tool the model can call is a small, hardcoded OpenSearch query — never a passthrough for
  * model-authored query DSL. This is the entire data-access boundary for the chat feature.
  *
  * Deliberately few, broad tools rather than many narrow ones: each extra tool the model has to
@@ -41,12 +41,9 @@ function clampLimit(value: unknown, fallback: number, max: number): number {
 
 /**
  * Hybrid search: combines lexical (BM25, operator:'and') and semantic (kNN on plotEmbedding) in
- * one ES request, so the model doesn't have to choose between "exact keywords" and "matches by
- * meaning" — Elasticsearch's own scoring blends both. Elastic's one-click hybrid retriever (RRF)
- * is Enterprise-only (verified against Elastic's docs before building this); this is the
- * documented free-tier alternative — a plain `query` + `knn` in the same request, combined by
- * score addition, with `boost` used to bring kNN's ~0-1 cosine range into the same ballpark as
- * BM25's typically-larger scores.
+ * one request, so the model doesn't have to choose between "exact keywords" and "matches by
+ * meaning". Both are `should` clauses, so a movie can match either one and scores are added up;
+ * `boost` brings kNN's 0-1 cosine range into the same ballpark as BM25's typically-larger scores.
  */
 const searchMovies: ToolExecutor = async (args) => {
   const query = asString(args.query);
@@ -66,11 +63,10 @@ const searchMovies: ToolExecutor = async (args) => {
   }
 
   if (!query) {
-    const result = await esClient.search<Movie>({
-      index: TITLES_INDEX,
+    const result = await searchDocs<Movie>(TITLES_INDEX, {
       query: filter.length ? { bool: { filter } } : { match_all: {} },
       size: limit,
-      sort: [{ numVotes: 'desc' as const }, { score: 'desc' as const }],
+      sort: [{ numVotes: 'desc' }, { score: 'desc' }],
     });
     return toSearchResult(result);
   }
@@ -79,35 +75,38 @@ const searchMovies: ToolExecutor = async (args) => {
   // "Spider-Man" tokenizes to ["spider", "man"], and "man" alone is common enough to match tons
   // of unrelated movies (Iron Man, ...) — 'and' requires every term to actually appear (still
   // fuzzy-matched, so minor typos are fine) before a document counts as a lexical hit at all.
-  const result = await esClient.search<Movie>({
-    index: TITLES_INDEX,
-    query: {
-      bool: {
-        must: [{ multi_match: { query, fields: ['title^3', 'description', 'genres'], operator: 'and' as const, fuzziness: 'AUTO' } }],
-        filter,
+  const lexical = {
+    multi_match: { query, fields: ['title^3', 'description', 'genres'], operator: 'and', fuzziness: 'AUTO' },
+  };
+  const semantic = {
+    knn: {
+      plotEmbedding: {
+        vector: await embedText(query),
+        k: limit,
+        // Applied during the vector search, so the `k` neighbours all satisfy the filter.
+        ...(filter.length ? { filter: { bool: { filter } } } : {}),
+        boost: 8,
       },
     },
-    knn: {
-      field: 'plotEmbedding',
-      query_vector: await embedText(query),
-      k: limit,
-      num_candidates: Math.max(limit * 10, 50),
-      filter: filter.length ? { bool: { filter } } : undefined,
-      boost: 8,
-    },
+  };
+  const result = await searchDocs<Movie>(TITLES_INDEX, {
+    query: { bool: { should: [lexical, semantic], minimum_should_match: 1, filter } },
     size: limit,
-  } as any);
+  });
   return toSearchResult(result);
 };
 
-function toSearchResult(result: Awaited<ReturnType<typeof esClient.search<Movie>>>) {
-  const total = typeof result.hits.total === 'number' ? result.hits.total : result.hits.total?.value ?? 0;
+function toSearchResult({ items, total }: SearchHitsResult<Movie>) {
   return {
     total,
-    items: result.hits.hits.map((hit) => {
-      const m = hit._source as Movie;
-      return { id: m.id, title: m.title, year: m.year, genres: m.genres, score: m.score, numVotes: m.numVotes };
-    }),
+    items: items.map((m) => ({
+      id: m.id,
+      title: m.title,
+      year: m.year,
+      genres: m.genres,
+      score: m.score,
+      numVotes: m.numVotes,
+    })),
   };
 }
 
@@ -115,26 +114,20 @@ const getTitleDetails: ToolExecutor = async (args) => {
   const id = asString(args.id);
   if (!id) return { error: 'id is required' };
 
-  try {
-    const result = await esClient.get<Movie>({ index: TITLES_INDEX, id });
-    const m = result._source;
-    if (!m) return { found: false };
-    return {
-      found: true,
-      id: m.id,
-      title: m.title,
-      year: m.year,
-      genres: m.genres,
-      runtimeMinutes: m.runtimeMinutes,
-      score: m.score,
-      numVotes: m.numVotes,
-      description: m.description,
-      credits: m.credits,
-    };
-  } catch (err: any) {
-    if (err?.meta?.statusCode === 404) return { found: false };
-    throw err;
-  }
+  const m = await getDoc<Movie>(TITLES_INDEX, id);
+  if (!m) return { found: false };
+  return {
+    found: true,
+    id: m.id,
+    title: m.title,
+    year: m.year,
+    genres: m.genres,
+    runtimeMinutes: m.runtimeMinutes,
+    score: m.score,
+    numVotes: m.numVotes,
+    description: m.description,
+    credits: m.credits,
+  };
 };
 
 const getPersonFilmography: ToolExecutor = async (args) => {
@@ -142,13 +135,12 @@ const getPersonFilmography: ToolExecutor = async (args) => {
   if (!name) return { error: 'name is required' };
   const limit = clampLimit(args.limit, 10, 20);
 
-  const result = await esClient.search<Actor>({
-    index: PEOPLE_INDEX,
+  const { items } = await searchDocs<Actor>(PEOPLE_INDEX, {
     query: { multi_match: { query: name, fields: ['name^3'], fuzziness: 'AUTO' } },
     size: 1,
   });
 
-  const hit = result.hits.hits[0]?._source;
+  const hit = items[0];
   if (!hit) return { found: false };
 
   return {
@@ -183,10 +175,8 @@ const aggregate: ToolExecutor = async (args) => {
   if (dimension === 'person') {
     if (genre) filter.push({ term: { genres: genre } });
 
-    const result = await esClient.search<Movie>({
-      index: TITLES_INDEX,
+    const aggregations = await searchAggs(TITLES_INDEX, {
       query: filter.length ? { bool: { filter } } : { match_all: {} },
-      size: 0,
       aggs: {
         credits: {
           nested: { path: 'credits' },
@@ -206,9 +196,9 @@ const aggregate: ToolExecutor = async (args) => {
           },
         },
       },
-    } as any);
+    });
 
-    const buckets = ((result as any).aggregations?.credits?.matching?.by_person?.buckets ?? []) as Array<{
+    const buckets = (aggregations.credits?.matching?.by_person?.buckets ?? []) as Array<{
       key: string;
       doc_count: number;
       name: { buckets: { key: string }[] };
@@ -224,10 +214,8 @@ const aggregate: ToolExecutor = async (args) => {
   }
 
   // dimension === 'genre' (default)
-  const result = await esClient.search<Movie>({
-    index: TITLES_INDEX,
+  const aggregations = await searchAggs(TITLES_INDEX, {
     query: filter.length ? { bool: { filter } } : { match_all: {} },
-    size: 0,
     aggs: {
       by_genre: {
         terms: { field: 'genres', size: 100 },
@@ -237,9 +225,9 @@ const aggregate: ToolExecutor = async (args) => {
         },
       },
     },
-  } as any);
+  });
 
-  const buckets = ((result as any).aggregations?.by_genre?.buckets ?? []) as Array<{
+  const buckets = (aggregations.by_genre?.buckets ?? []) as Array<{
     key: string;
     doc_count: number;
     avgScore: { value: number | null };

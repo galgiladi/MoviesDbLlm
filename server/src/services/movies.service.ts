@@ -1,5 +1,6 @@
-import { esClient } from '../es/client';
+import { esClient, getDoc, searchDocs } from '../es/client';
 import { TITLES_INDEX } from '../es/indices';
+import { buildTextQuery } from '../es/textQuery';
 import { Movie, MovieInput } from '../types/movie';
 
 export interface SearchMoviesParams {
@@ -16,54 +17,66 @@ export interface SearchResult<T> {
 }
 
 export async function searchMovies({ q, page, size }: SearchMoviesParams): Promise<SearchResult<Movie>> {
-  // Text match only decides *which* movies match; ranking is always by popularity (numVotes),
-  // same as the no-query listing, so well-known movies surface first everywhere in the app —
-  // a pure relevance (_score) sort could otherwise put an obscure exact title match above a far
-  // more famous partial match (e.g. "Batman" outranking "Batman Begins").
-  // operator: 'and' matters here: with the default 'or', a multi-word query like "Spider-Man"
-  // tokenizes to ["spider", "man"], and "man" alone is common enough to match tons of unrelated
-  // movies (Iron Man, ...) — which, combined with sorting by popularity above, let famous
-  // unrelated blockbusters swamp the real matches. 'and' requires every term to actually appear
-  // (still fuzzy-matched, so minor typos are fine) before a document counts as a hit at all.
-  const query = q && q.trim()
-    ? {
-        multi_match: {
-          query: q.trim(),
-          fields: ['title^3', 'description', 'genres'],
-          operator: 'and' as const,
-          fuzziness: 'AUTO',
-        },
-      }
-    : { match_all: {} };
+  const trimmed = q?.trim();
 
-  const result = await esClient.search<Movie>({
-    index: TITLES_INDEX,
-    query,
+  const { items, total } = await searchDocs<Movie>(TITLES_INDEX, {
+    query: trimmed ? buildMovieQuery(trimmed) : { match_all: {} },
     from: (page - 1) * size,
     size,
-    sort: [{ numVotes: 'desc' as const }, { score: 'desc' as const }],
+    sort: trimmed ? ['_score'] : [{ numVotes: 'desc' }, { score: 'desc' }],
   });
 
-  const total = typeof result.hits.total === 'number'
-    ? result.hits.total
-    : result.hits.total?.value ?? 0;
+  return { items, total, page, size };
+}
 
+/**
+ * Text relevance multiplied by popularity. Relevance has to take part in the ranking because the phonetic
+ * layer also returns weak sound-alike matches, which a pure popularity sort would put above the real ones.
+ * The log keeps popularity strong enough that a famous movie beats an obscure one with a similar title.
+ */
+function buildMovieQuery(q: string): Record<string, unknown> {
   return {
-    items: result.hits.hits.map((hit) => hit._source as Movie),
-    total,
-    page,
-    size,
+    function_score: {
+      query: {
+        bool: {
+          should: [
+            buildTextQuery(q, {
+              fuzzy: ['title^3', 'description', 'genres'],
+              folded: 'title.folded',
+              phonetic: 'title.phonetic',
+            }),
+            // Movies whose cast matches ("Shwarzeneger" -> his films). Lower weight than a title match.
+            {
+              nested: {
+                path: 'credits',
+                score_mode: 'max',
+                boost: 0.6,
+                query: {
+                  bool: {
+                    filter: [{ terms: { 'credits.category': ['actor', 'actress'] } }],
+                    must: [
+                      buildTextQuery(q, {
+                        fuzzy: ['credits.name'],
+                        folded: 'credits.name.folded',
+                        phonetic: 'credits.name.phonetic',
+                      }),
+                    ],
+                  },
+                },
+              },
+            },
+          ],
+          minimum_should_match: 1,
+        },
+      },
+      field_value_factor: { field: 'numVotes', modifier: 'log2p', missing: 0 },
+      boost_mode: 'multiply',
+    },
   };
 }
 
 export async function getMovieById(id: string): Promise<Movie | null> {
-  try {
-    const result = await esClient.get<Movie>({ index: TITLES_INDEX, id });
-    return result._source ?? null;
-  } catch (err: any) {
-    if (err?.meta?.statusCode === 404) return null;
-    throw err;
-  }
+  return getDoc<Movie>(TITLES_INDEX, id);
 }
 
 export async function createMovie(movie: MovieInput): Promise<Movie> {
@@ -72,7 +85,7 @@ export async function createMovie(movie: MovieInput): Promise<Movie> {
   await esClient.index({
     index: TITLES_INDEX,
     id: doc.id,
-    document: doc,
+    body: doc,
     refresh: 'wait_for',
   });
   return doc;
@@ -86,7 +99,7 @@ export async function patchMovie(id: string, partial: Partial<Movie>): Promise<M
   await esClient.update({
     index: TITLES_INDEX,
     id,
-    doc: update,
+    body: { doc: update },
     refresh: 'wait_for',
   });
 

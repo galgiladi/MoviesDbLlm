@@ -98,9 +98,11 @@ async function processBatch(
           await esClient.update({
             index: TITLES_INDEX,
             id,
-            doc: {
-              description: match.overview,
-              ...(match.posterUrl ? { posterUrl: match.posterUrl } : {}),
+            body: {
+              doc: {
+                description: match.overview,
+                ...(match.posterUrl ? { posterUrl: match.posterUrl } : {}),
+              },
             },
           });
           enriched++;
@@ -129,18 +131,20 @@ async function main() {
   console.log('Starting TMDb plot enrichment (resumable - safe to Ctrl+C and re-run later)...');
 
   for (;;) {
-    const result = await esClient.search<{ id: string }>({
+    const { body } = await esClient.search({
       index: TITLES_INDEX,
-      size: PAGE_SIZE,
-      sort: [{ id: 'asc' as const }],
-      _source: ['id'],
-      ...(searchAfter ? { search_after: searchAfter } : {}),
+      body: {
+        size: PAGE_SIZE,
+        sort: [{ id: 'asc' }],
+        _source: ['id'],
+        ...(searchAfter ? { search_after: searchAfter as string[] } : {}),
+      },
     });
 
-    const hits = result.hits.hits;
+    const hits = body.hits.hits;
     if (hits.length === 0) break;
 
-    const ids = hits.map((hit) => hit._source!.id);
+    const ids = hits.map((hit) => (hit._source as { id: string }).id);
     const { enriched, attempted } = await processBatch(ids, progress);
     totalProcessed += attempted;
     totalEnriched += enriched;

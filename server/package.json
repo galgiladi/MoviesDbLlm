@@ -12,11 +12,13 @@
     "seed:index": "ts-node src/scripts/seed/indexSeed.ts",
     "seed": "npm run seed:download && npm run seed:build && npm run seed:index",
     "enrich:plots": "ts-node src/scripts/enrich/plots.ts",
-    "enrich:embeddings": "ts-node src/scripts/enrich/embedPlots.ts"
+    "enrich:embeddings": "ts-node src/scripts/enrich/embedPlots.ts",
+    "migrate:v2": "ts-node src/scripts/migrate/v2.ts"
   },
   "dependencies": {
-    "@elastic/elasticsearch": "^8.15.0",
+    "@aws-sdk/credential-provider-node": "^3.972.99",
     "@huggingface/transformers": "^4.2.0",
+    "@opensearch-project/opensearch": "^3.10.0",
     "axios": "^1.7.7",
     "cheerio": "^1.0.0",
     "cors": "^2.8.5",
